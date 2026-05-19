@@ -1,0 +1,21 @@
+# Build artifacts (addon itself does not build, but examples might)
+obj/
+bin/*
+!bin/data/
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vs/
+*.user
+
+# Local IDE caches
+.vscode/browse.db
+.vscode/ipch/
+
+# Misc
+*.log
