@@ -122,6 +122,7 @@ void ensureGenicamGentl64Path() {
 Grabber::Grabber() {
 	parameters.group.add(parameters.exposureAuto);
 	parameters.group.add(parameters.exposureUs);
+	parameters.group.add(parameters.gainAuto);
 	parameters.group.add(parameters.gain);
 	parameters.group.add(parameters.gamma);
 	parameters.group.add(parameters.wbAuto);
@@ -374,6 +375,9 @@ bool Grabber::openDevice() {
 			// Optional userset.
 		}
 
+		// Trim the GUI parameter group to only the nodes this specific camera exposes.
+		rebuildAvailableParameters();
+
 		const auto payloadSize = findNode<peak::core::nodes::IntegerNode>(nodemapRemoteDevice, "PayloadSize")->Value();
 		const auto bufferCount = dataStream->NumBuffersAnnouncedMinRequired();
 
@@ -519,10 +523,84 @@ void Grabber::closeDevice() {
 	imageConverter.reset();
 }
 
+bool Grabber::nodeExists(const std::string & name) const {
+	if (!nodemapRemoteDevice) {
+		return false;
+	}
+	try {
+		auto node = nodemapRemoteDevice->FindNode<peak::core::nodes::Node>(name);
+		return node != nullptr;
+	} catch (const peak::core::NotFoundException&) {
+		return false;
+	} catch (const std::exception&) {
+		return false;
+	}
+}
+
+void Grabber::rebuildAvailableParameters() {
+	if (!nodemapRemoteDevice) {
+		return;
+	}
+
+	// Snapshot of probed nodes for one summary log line.
+	std::vector<std::string> kept;
+	std::vector<std::string> dropped;
+
+	auto keepIf = [&](bool present, ofAbstractParameter & param) {
+		const std::string name = param.getName();
+		if (present) {
+			parameters.group.add(param);
+			kept.push_back(name);
+		} else {
+			dropped.push_back(name);
+		}
+	};
+
+	parameters.group.clear();
+
+	// Order chosen to keep the GUI layout intuitive.
+	keepIf(nodeExists("ExposureAuto"), parameters.exposureAuto);
+	keepIf(nodeExists("ExposureTime"), parameters.exposureUs);
+	keepIf(nodeExists("GainAuto"), parameters.gainAuto);
+	keepIf(nodeExists("Gain"), parameters.gain);
+	keepIf(nodeExists("Gamma"), parameters.gamma);
+
+	const bool hasWb = nodeExists("BalanceWhiteAuto");
+	keepIf(hasWb, parameters.wbAuto);
+	keepIf(hasWb, parameters.wbR);
+	keepIf(hasWb, parameters.wbG);
+	keepIf(hasWb, parameters.wbB);
+
+	keepIf(nodeExists("AcquisitionFrameRate"), parameters.fps);
+	keepIf(nodeExists("BlackLevel"), parameters.blackLevel);
+	keepIf(nodeExists("ReverseX"), parameters.reverseX);
+	keepIf(nodeExists("ReverseY"), parameters.reverseY);
+	keepIf(nodeExists("Saturation"), parameters.saturation);
+	keepIf(nodeExists("Sharpness"), parameters.sharpness);
+	keepIf(nodeExists("ExposureAutoUpperLimit"), parameters.exposureAutoUpperUs);
+	keepIf(nodeExists("ExposureAutoLowerLimit"), parameters.exposureAutoLowerUs);
+	keepIf(nodeExists("GainAutoUpperLimit"), parameters.gainAutoUpper);
+	keepIf(nodeExists("GainAutoLowerLimit"), parameters.gainAutoLower);
+
+	// Always available - addon-side, no camera node.
+	parameters.group.add(parameters.processingMode);
+	parameters.group.add(parameters.outputFormat);
+
+	if (!dropped.empty()) {
+		std::string joined;
+		for (size_t i = 0; i < dropped.size(); ++i) {
+			if (i > 0) joined += ", ";
+			joined += dropped[i];
+		}
+		ofLogNotice("ofxIdsPeak") << "Hiding unsupported parameters: " << joined;
+	}
+}
+
 void Grabber::registerParameterListeners() {
 	parameterListeners.unsubscribeAll();
 	parameterListeners.push(parameters.exposureAuto.newListener([this](bool&) { applyParameters(); }));
 	parameterListeners.push(parameters.exposureUs.newListener([this](float&) { applyParameters(); }));
+	parameterListeners.push(parameters.gainAuto.newListener([this](bool&) { applyParameters(); }));
 	parameterListeners.push(parameters.gain.newListener([this](float&) { applyGainManual(); }));
 	parameterListeners.push(parameters.gamma.newListener([this](float&) { applyParameters(); }));
 	parameterListeners.push(parameters.wbAuto.newListener([this](bool&) { applyParameters(); }));
@@ -567,6 +645,21 @@ void Grabber::applyParameters() {
 				auto exposureNode = findNode<peak::core::nodes::FloatNode>(nodemapRemoteDevice, "ExposureTime");
 				const double target = clampFloat(parameters.exposureUs.get(), exposureNode->Minimum(), exposureNode->Maximum());
 				exposureNode->SetValue(target);
+			}
+		} catch (const peak::core::NotFoundException&) {
+		}
+
+		try {
+			auto gainAutoNode = findNode<peak::core::nodes::EnumerationNode>(nodemapRemoteDevice, "GainAuto");
+			if (parameters.gainAuto.get()) {
+				gainAutoNode->SetCurrentEntry("Continuous");
+			} else {
+				gainAutoNode->SetCurrentEntry("Off");
+				auto gainSelector = findNode<peak::core::nodes::EnumerationNode>(nodemapRemoteDevice, "GainSelector");
+				gainSelector->SetCurrentEntry("AnalogAll");
+				auto gainNode = findNode<peak::core::nodes::FloatNode>(nodemapRemoteDevice, "Gain");
+				const double target = clampFloat(parameters.gain.get(), gainNode->Minimum(), gainNode->Maximum());
+				gainNode->SetValue(target);
 			}
 		} catch (const peak::core::NotFoundException&) {
 		}
@@ -680,6 +773,12 @@ void Grabber::applyGainManual() {
 		gainNode->SetValue(target);
 	} catch (const std::exception& e) {
 		ofLogWarning("ofxIdsPeak") << "applyGainManual failed: " << e.what();
+	}
+
+	// Keep the GUI toggle in sync with the hardware state, but skip the
+	// listener so we don't re-enter applyParameters().
+	if (parameters.gainAuto.get()) {
+		parameters.gainAuto.setWithoutEventNotifications(false);
 	}
 }
 

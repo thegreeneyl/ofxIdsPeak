@@ -33,6 +33,7 @@ public:
 		ofParameterGroup group{"ofxIdsPeak"};
 		ofParameter<bool> exposureAuto{"exposure auto", true};
 		ofParameter<float> exposureUs{"exposure (us)", 10000, 50, 100000};
+		ofParameter<bool> gainAuto{"gain auto", true};
 		ofParameter<float> gain{"gain", 1.0f, 1.0f, 16.0f};
 		ofParameter<float> gamma{"gamma", 1.0f, 0.3f, 3.0f};
 		ofParameter<float> wbR{"wb red", 1.0f, 0.0f, 8.0f};
@@ -100,6 +101,8 @@ private:
 	bool startAcquisition();
 	void stopAcquisition();
 	void applyParameters();
+	void rebuildAvailableParameters();
+	bool nodeExists(const std::string & name) const;
 	void applyGainManual();
 	void registerParameterListeners();
 	void reconfigureOutputFormat();
