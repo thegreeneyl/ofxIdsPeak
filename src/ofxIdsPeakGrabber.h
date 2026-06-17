@@ -27,6 +27,15 @@ enum class OutputFormat {
 	Mono = 2  ///< Mono8 / OF_IMAGE_GRAYSCALE / GL_LUMINANCE (fastest CV path).
 };
 
+/// Which physical device a Grabber should open. Lets two grabbers map
+/// deterministically to specific cameras instead of "first openable".
+enum class DeviceSelect {
+	Any = 0,   ///< First openable device (legacy behavior).
+	Serial,    ///< Match DeviceDescriptor::SerialNumber() == value.
+	Model,     ///< Match DeviceDescriptor::ModelName() containing value.
+	Index      ///< Pick the Nth openable device (0-based).
+};
+
 class Grabber : public ofThread {
 public:
 	struct Parameters {
@@ -80,6 +89,10 @@ public:
 
 	/// Opt-in preset: LatestOnly + RGB (does not change camera exposure/WB or app vsync).
 	void applyLowLatencyPreset(OutputFormat format = OutputFormat::RGB);
+
+	/// Choose which physical camera setup() opens. Must be called before setup().
+	/// value is the serial/model string; index is used only for DeviceSelect::Index.
+	void setDeviceSelector(DeviceSelect mode, const std::string & value = "", int index = 0);
 
 	void setRawMode(bool enabled);
 	bool getRawMode() const { return rawMode; }
@@ -138,6 +151,11 @@ private:
 
 	bool peakLibraryInitialized = false;
 	bool rawMode = false;
+
+	DeviceSelect deviceSelect = DeviceSelect::Any;
+	std::string deviceSelectValue;
+	int deviceSelectIndex = 0;
+
 	size_t imageWidth = 0;
 	size_t imageHeight = 0;
 	peak::ipl::PixelFormatName inputPixelFormat;

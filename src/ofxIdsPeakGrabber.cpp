@@ -175,6 +175,12 @@ void Grabber::setRawMode(bool enabled) {
 	rawMode = enabled;
 }
 
+void Grabber::setDeviceSelector(DeviceSelect mode, const std::string& value, int index) {
+	deviceSelect = mode;
+	deviceSelectValue = value;
+	deviceSelectIndex = index;
+}
+
 Grabber::OutputFormatInfo Grabber::getOutputFormatInfo() const {
 	return getOutputFormatInfo(getOutputFormat());
 }
@@ -340,20 +346,66 @@ bool Grabber::openDevice() {
 		auto& deviceManager = peak::DeviceManager::Instance();
 		deviceManager.Update();
 
-		if (deviceManager.Devices().empty()) {
+		const auto& devices = deviceManager.Devices();
+		if (devices.empty()) {
 			ofLogError("ofxIdsPeak") << "No IDS peak device found";
 			return false;
 		}
 
-		for (const auto& candidate : deviceManager.Devices()) {
-			if (candidate->IsOpenable()) {
+		// Safe identifier readers: the descriptor may throw for unsupported
+		// fields depending on the transport layer, so default to empty.
+		auto serialOf = [](const auto& desc) -> std::string {
+			try { return desc->SerialNumber(); } catch (const std::exception&) { return {}; }
+		};
+		auto modelOf = [](const auto& desc) -> std::string {
+			try { return desc->ModelName(); } catch (const std::exception&) { return {}; }
+		};
+
+		// Log every enumerated device so users can discover the serial/model
+		// strings to put into the per-eye JSON "camera" block.
+		for (size_t i = 0; i < devices.size(); ++i) {
+			ofLogNotice("ofxIdsPeak") << "device[" << i << "] serial='" << serialOf(devices[i])
+				<< "' model='" << modelOf(devices[i]) << "' openable="
+				<< (devices[i]->IsOpenable() ? "yes" : "no");
+		}
+
+		int openableSeen = 0;
+		for (const auto& candidate : devices) {
+			if (!candidate->IsOpenable()) {
+				continue;
+			}
+
+			bool match = false;
+			switch (deviceSelect) {
+			case DeviceSelect::Serial:
+				match = !deviceSelectValue.empty() && serialOf(candidate) == deviceSelectValue;
+				break;
+			case DeviceSelect::Model:
+				match = !deviceSelectValue.empty()
+					&& modelOf(candidate).find(deviceSelectValue) != std::string::npos;
+				break;
+			case DeviceSelect::Index:
+				match = (openableSeen == deviceSelectIndex);
+				break;
+			case DeviceSelect::Any:
+			default:
+				match = true;
+				break;
+			}
+			++openableSeen;
+
+			if (match) {
 				device = candidate->OpenDevice(peak::core::DeviceAccessType::Control);
+				ofLogNotice("ofxIdsPeak") << "opened device serial='" << serialOf(candidate)
+					<< "' model='" << modelOf(candidate) << "'";
 				break;
 			}
 		}
 
 		if (!device) {
-			ofLogError("ofxIdsPeak") << "No openable IDS peak device found";
+			ofLogError("ofxIdsPeak") << "No matching openable IDS peak device found"
+				<< " (select mode=" << static_cast<int>(deviceSelect)
+				<< " value='" << deviceSelectValue << "' index=" << deviceSelectIndex << ")";
 			return false;
 		}
 
