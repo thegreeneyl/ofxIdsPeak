@@ -1,5 +1,9 @@
 #include "ofxIdsPeakGrabber.h"
 
+// The IDS peak SDK is Linux-only; on other platforms this whole translation
+// unit compiles to nothing (see the matching guard in the header).
+#if !defined(__APPLE__)
+
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -909,3 +913,5 @@ void Grabber::threadedFunction() {
 }
 
 } // namespace ofxIdsPeak
+
+#endif // !defined(__APPLE__)

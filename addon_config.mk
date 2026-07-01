@@ -7,6 +7,16 @@ meta:
 common:
 	ADDON_DEPENDENCIES = ofxGui
 
+# macOS (and any non-Linux host) has no IDS peak SDK, so the grabber cannot be
+# built here. Exclude its source from the compile so the addon degrades to a
+# harmless no-op; the consuming app is expected to define OMNIVISU_NO_CAMERA and
+# run from recorded playback instead. (The src include path is left in place --
+# the header is inert on macOS via its own __APPLE__ guard -- because the OF
+# build system does not reset ADDON_INCLUDES_EXCLUDE between addons, so setting
+# it here would wrongly strip the following addons' include dirs.)
+osx:
+	ADDON_SOURCES_EXCLUDE = src/ofxIdsPeakGrabber.cpp
+
 linux64:
 	ADDON_INCLUDES = src
 	IDS_PEAK_HEADER_ROOT := $(patsubst %/peak/peak.hpp,%,$(shell find /usr/include /usr/local/include /opt/ids /opt/ids-peak -path '*/peak/peak.hpp' 2>/dev/null | head -n1))

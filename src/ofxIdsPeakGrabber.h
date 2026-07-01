@@ -1,5 +1,10 @@
 #pragma once
 
+// The IDS peak SDK is only available on Linux. On any other platform (e.g.
+// macOS) the <peak/...> headers do not exist, so this addon compiles to
+// nothing and callers are expected to guard usage behind OMNIVISU_NO_CAMERA.
+#if !defined(__APPLE__)
+
 #include "ofMain.h"
 #include "ofxGui.h"
 
@@ -167,3 +172,5 @@ private:
 };
 
 } // namespace ofxIdsPeak
+
+#endif // !defined(__APPLE__)
