@@ -15,6 +15,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace ofxIdsPeak {
@@ -73,7 +74,19 @@ public:
 	Grabber();
 	~Grabber() override;
 
+	/// Opens the selected device and starts acquisition. Retryable: a failed
+	/// attempt (e.g. camera not plugged in yet) releases the device but keeps
+	/// the grabber usable, so calling setup() again later can succeed once the
+	/// hardware appears. Returns true when already initialized. BLOCKS for the
+	/// duration of device enumeration/open; prefer setupAsync() for retries.
 	bool setup();
+	/// Runs the same open sequence as setup() on a background thread, so
+	/// device enumeration and open (which take up to several seconds) never
+	/// stall the main/GL thread. No-op while already initialized or while an
+	/// attempt is still running. Success is observable via isInitialized().
+	void setupAsync();
+	/// True while a setupAsync() attempt is running on the init thread.
+	bool isSetupRunning() const { return setupRunning.load(); }
 	void update();
 	void close();
 
@@ -95,6 +108,16 @@ public:
 	/// Opt-in preset: LatestOnly + RGB (does not change camera exposure/WB or app vsync).
 	void applyLowLatencyPreset(OutputFormat format = OutputFormat::RGB);
 
+	/// Bracket a bulk write into `parameters.group` (e.g. ofDeserialize on
+	/// config reload). beginParameterBatch() detaches the per-parameter
+	/// listeners so the write does not trigger a storm of applyParameters()
+	/// and, critically, a reconfigureOutputFormat() buffer realloc that would
+	/// race the live capture thread and crash. endParameterBatch() re-attaches
+	/// the listeners and applies the tunable camera parameters exactly once
+	/// (output format / buffer layout are intentionally left untouched).
+	void beginParameterBatch();
+	void endParameterBatch();
+
 	/// Choose which physical camera setup() opens. Must be called before setup().
 	/// value is the serial/model string; index is used only for DeviceSelect::Index.
 	void setDeviceSelector(DeviceSelect mode, const std::string & value = "", int index = 0);
@@ -113,8 +136,20 @@ private:
 		ofImageType ofType;
 	};
 
+	/// The full open sequence shared by setup() and setupAsync(). May run on
+	/// the init thread, so it must not touch GL state (texture) or
+	/// latestPixels directly; display-side effects go through the
+	/// displayClearRequested / textureReallocRequested flags that update()
+	/// (main thread) consumes.
+	bool setupInternal();
 	bool openDevice();
 	void closeDevice();
+	/// Releases the device/stream/capture thread but keeps the peak library
+	/// reference, the frame channel and the parameter listeners alive, so the
+	/// grabber can re-open later (hot-plug). Requests a display clear so the
+	/// downstream "waiting for camera" states re-engage instead of freezing
+	/// on the last frame. Safe to call from the init thread.
+	void teardownDevice();
 	bool configureDevice();
 	bool startAcquisition();
 	void stopAcquisition();
@@ -154,8 +189,39 @@ private:
 	std::atomic<unsigned int> errorCounter{0};
 	std::atomic<unsigned int> droppedFrameCounter{0};
 
+	/// Set by the capture thread after kMaxConsecutiveCaptureErrors failures
+	/// in a row (typically an unplugged camera); update() then tears the
+	/// device down so a later setup() can reconnect.
+	std::atomic<bool> deviceLost{false};
+	std::atomic<unsigned int> consecutiveCaptureErrors{0};
+
+	/// Background open (setupAsync). initThread is joined before a new
+	/// attempt starts and in close(); setupRunning guards double-starts.
+	std::thread initThread;
+	std::atomic<bool> setupRunning{false};
+	/// Cross-thread requests consumed by update() on the main/GL thread:
+	/// clear the displayed pixels/texture (device torn down), and force a
+	/// texture reallocation on the next frame (buffer layout changed).
+	std::atomic<bool> displayClearRequested{false};
+	std::atomic<bool> textureReallocRequested{false};
+
+	/// True while this instance holds a reference on the (process-wide,
+	/// refcounted) peak library.
 	bool peakLibraryInitialized = false;
 	bool rawMode = false;
+
+	/// rebuildAvailableParameters() only runs during the FIRST setup()
+	/// attempt: on a late (hot-plug) open the GUI/JSON already own the
+	/// parameter group and a rebuild would clear it under them.
+	bool firstSetupAttemptDone = false;
+	/// Rate-limits "no device" retry logging: warn once per failure onset,
+	/// verbose afterwards, reset on a successful open.
+	bool openFailureLogged = false;
+	/// Signature of the last enumerated device list, so retries only log the
+	/// list when it actually changed.
+	std::string lastEnumSignature;
+
+	static constexpr unsigned int kMaxConsecutiveCaptureErrors = 5;
 
 	DeviceSelect deviceSelect = DeviceSelect::Any;
 	std::string deviceSelectValue;

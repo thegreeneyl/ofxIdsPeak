@@ -49,6 +49,47 @@ int outputFormatToInt(OutputFormat format) {
 	return static_cast<int>(format);
 }
 
+// Process-wide peak library lifetime, shared by all Grabber instances. The
+// library must stay initialized as long as ANY grabber uses it: a per-grabber
+// Library::Close() (the old behavior) would shut it down under a sibling
+// camera that is still capturing. The same mutex also serializes
+// DeviceManager::Update() + OpenDevice so two grabbers can't enumerate/claim
+// devices concurrently.
+std::mutex& peakLibraryMutex() {
+	static std::mutex m;
+	return m;
+}
+
+int gPeakLibraryRefCount = 0; // guarded by peakLibraryMutex()
+
+bool acquirePeakLibraryRef() {
+	std::lock_guard<std::mutex> lock(peakLibraryMutex());
+	if (gPeakLibraryRefCount == 0) {
+		try {
+			peak::Library::Initialize();
+		} catch (const std::exception& e) {
+			ofLogError("ofxIdsPeak") << "Library::Initialize failed: " << e.what();
+			return false;
+		}
+	}
+	++gPeakLibraryRefCount;
+	return true;
+}
+
+void releasePeakLibraryRef() {
+	std::lock_guard<std::mutex> lock(peakLibraryMutex());
+	if (gPeakLibraryRefCount <= 0) {
+		return;
+	}
+	if (--gPeakLibraryRefCount == 0) {
+		try {
+			peak::Library::Close();
+		} catch (const std::exception& e) {
+			ofLogWarning("ofxIdsPeak") << "Library::Close failed: " << e.what();
+		}
+	}
+}
+
 #if defined(TARGET_LINUX)
 namespace fs = std::filesystem;
 
@@ -212,8 +253,6 @@ Grabber::OutputFormatInfo Grabber::getOutputFormatInfo(OutputFormat format) cons
 void Grabber::allocatePixelBuffers() {
 	activeOutputFormat = getOutputFormatInfo();
 
-	latestPixels.allocate(imageWidth, imageHeight, activeOutputFormat.ofType);
-
 	conversionPool.clear();
 	conversionPool.resize(kConversionPoolSize);
 	for (auto& pixels : conversionPool) {
@@ -221,7 +260,11 @@ void Grabber::allocatePixelBuffers() {
 	}
 	conversionPoolIndex = 0;
 
-	texture.clear();
+	// latestPixels/texture are main-thread state and this may run on the init
+	// thread: latestPixels is simply replaced by the first arriving frame, and
+	// update() reallocates the texture when this flag (or a size change) says
+	// the buffer layout changed.
+	textureReallocRequested = true;
 }
 
 void Grabber::reconfigureOutputFormat() {
@@ -248,6 +291,28 @@ void Grabber::reconfigureOutputFormat() {
 }
 
 bool Grabber::setup() {
+	if (setupRunning.load()) {
+		// An async attempt is in flight; don't run a second open concurrently.
+		return initialized.load();
+	}
+	return setupInternal();
+}
+
+void Grabber::setupAsync() {
+	if (initialized.load() || setupRunning.exchange(true)) {
+		return;
+	}
+	// Reap the previous (finished) attempt before launching a new one.
+	if (initThread.joinable()) {
+		initThread.join();
+	}
+	initThread = std::thread([this] {
+		setupInternal();
+		setupRunning = false;
+	});
+}
+
+bool Grabber::setupInternal() {
 	if (initialized) {
 		return true;
 	}
@@ -256,32 +321,34 @@ bool Grabber::setup() {
 	ensureGenicamGentl64Path();
 #endif
 
-	try {
-		peak::Library::Initialize();
+	if (!peakLibraryInitialized) {
+		if (!acquirePeakLibraryRef()) {
+			firstSetupAttemptDone = true;
+			return false;
+		}
 		peakLibraryInitialized = true;
-	} catch (const std::exception& e) {
-		ofLogError("ofxIdsPeak") << "Library::Initialize failed: " << e.what();
+	}
+
+	// Failed attempts release the device but NOT the library or the frame
+	// channel, so a later setup() (hot-plug retry) starts from a clean slate.
+	bool ok = openDevice();
+	if (ok) {
+		ok = configureDevice();
+	}
+	if (ok) {
+		registerParameterListeners();
+		applyParameters();
+		ok = startAcquisition();
+	}
+	firstSetupAttemptDone = true;
+	if (!ok) {
+		teardownDevice();
 		return false;
 	}
 
-	if (!openDevice()) {
-		close();
-		return false;
-	}
-
-	if (!configureDevice()) {
-		close();
-		return false;
-	}
-
-	registerParameterListeners();
-	applyParameters();
-
-	if (!startAcquisition()) {
-		close();
-		return false;
-	}
-
+	openFailureLogged = false;
+	consecutiveCaptureErrors = 0;
+	deviceLost = false;
 	acquisitionRunning = true;
 	startThread();
 	initialized = true;
@@ -289,6 +356,23 @@ bool Grabber::setup() {
 }
 
 void Grabber::update() {
+	// Capture thread flagged a lost device (unplug): release it here on the
+	// main thread so a later setup() can reconnect once it reappears.
+	if (deviceLost.load()) {
+		ofLogWarning("ofxIdsPeak") << "device lost after repeated acquisition errors; "
+			<< "releasing camera and waiting for reconnect";
+		teardownDevice();
+	}
+
+	// Deferred display clear from teardownDevice(): executed here because
+	// teardown may run on the init thread, and the texture (GL) plus
+	// latestPixels (read by the app all over the main thread) must only be
+	// touched from the main thread.
+	if (displayClearRequested.exchange(false)) {
+		latestPixels.clear();
+		texture.clear();
+	}
+
 	frameNew = false;
 
 	ofPixels received;
@@ -305,9 +389,11 @@ void Grabber::update() {
 	}
 
 	if (gotFrame) {
-		if (!texture.isAllocated()
+		if (textureReallocRequested.exchange(false)
+			|| !texture.isAllocated()
 			|| texture.getWidth() != static_cast<int>(latestPixels.getWidth())
 			|| texture.getHeight() != static_cast<int>(latestPixels.getHeight())) {
+			texture.clear();
 			texture.allocate(latestPixels);
 		}
 		texture.loadData(latestPixels);
@@ -315,7 +401,7 @@ void Grabber::update() {
 	}
 }
 
-void Grabber::close() {
+void Grabber::teardownDevice() {
 	if (isThreadRunning()) {
 		acquisitionRunning = false;
 		stopAcquisition();
@@ -325,34 +411,69 @@ void Grabber::close() {
 		stopAcquisition();
 	}
 
-	parameterListeners.unsubscribeAll();
-
 	closeDevice();
 
-	if (peakLibraryInitialized) {
-		try {
-			peak::Library::Close();
-		} catch (const std::exception& e) {
-			ofLogWarning("ofxIdsPeak") << "Library::Close failed: " << e.what();
-		}
-		peakLibraryInitialized = false;
+	// Drop stale frames, and ask update() (main/GL thread) to clear the
+	// displayed pixels/texture so the app's "waiting for camera" state
+	// re-engages instead of freezing on the last frame. Texture/latestPixels
+	// are NOT touched here: teardown may run on the init thread.
+	{
+		ofPixels discarded;
+		while (frameChannel.tryReceive(discarded)) {}
 	}
+	displayClearRequested = true;
 
 	initialized = false;
 	acquisitionRunning = false;
+	deviceLost = false;
+	consecutiveCaptureErrors = 0;
+}
+
+void Grabber::close() {
+	// Wait for a possibly in-flight async open before tearing down. Attempts
+	// are bounded (enumeration + open), so this join terminates.
+	if (initThread.joinable()) {
+		initThread.join();
+	}
+
+	teardownDevice();
+
+	parameterListeners.unsubscribeAll();
+
+	if (peakLibraryInitialized) {
+		releasePeakLibraryRef();
+		peakLibraryInitialized = false;
+	}
+
 	frameChannel.close();
 	conversionPool.clear();
 	channelSendBuffer.clear();
 }
 
 bool Grabber::openDevice() {
+	// One-shot warning per failure onset, verbose while the failure persists
+	// (hot-plug retries run every couple of seconds and must not flood).
+	auto logOpenFailure = [this](const std::string& msg) {
+		if (openFailureLogged) {
+			ofLogVerbose("ofxIdsPeak") << msg;
+		} else {
+			ofLogWarning("ofxIdsPeak") << msg << " - will keep retrying";
+			openFailureLogged = true;
+		}
+	};
+
 	try {
+		// Serialize enumeration/open across grabbers: DeviceManager is a
+		// process-wide singleton and two eyes may retry around the same time.
+		std::lock_guard<std::mutex> enumLock(peakLibraryMutex());
+
 		auto& deviceManager = peak::DeviceManager::Instance();
 		deviceManager.Update();
 
 		const auto& devices = deviceManager.Devices();
 		if (devices.empty()) {
-			ofLogError("ofxIdsPeak") << "No IDS peak device found";
+			lastEnumSignature.clear();
+			logOpenFailure("No IDS peak device found");
 			return false;
 		}
 
@@ -366,11 +487,20 @@ bool Grabber::openDevice() {
 		};
 
 		// Log every enumerated device so users can discover the serial/model
-		// strings to put into the per-eye JSON "camera" block.
-		for (size_t i = 0; i < devices.size(); ++i) {
-			ofLogNotice("ofxIdsPeak") << "device[" << i << "] serial='" << serialOf(devices[i])
-				<< "' model='" << modelOf(devices[i]) << "' openable="
-				<< (devices[i]->IsOpenable() ? "yes" : "no");
+		// strings to put into the per-eye JSON "camera" block. Retries only
+		// log when the device list actually changed.
+		std::string enumSignature;
+		for (const auto& d : devices) {
+			enumSignature += serialOf(d) + "|" + modelOf(d) + "|"
+				+ (d->IsOpenable() ? "1" : "0") + ";";
+		}
+		if (enumSignature != lastEnumSignature) {
+			lastEnumSignature = enumSignature;
+			for (size_t i = 0; i < devices.size(); ++i) {
+				ofLogNotice("ofxIdsPeak") << "device[" << i << "] serial='" << serialOf(devices[i])
+					<< "' model='" << modelOf(devices[i]) << "' openable="
+					<< (devices[i]->IsOpenable() ? "yes" : "no");
+			}
 		}
 
 		int openableSeen = 0;
@@ -407,9 +537,9 @@ bool Grabber::openDevice() {
 		}
 
 		if (!device) {
-			ofLogError("ofxIdsPeak") << "No matching openable IDS peak device found"
-				<< " (select mode=" << static_cast<int>(deviceSelect)
-				<< " value='" << deviceSelectValue << "' index=" << deviceSelectIndex << ")";
+			logOpenFailure("No matching openable IDS peak device found"
+				" (select mode=" + std::to_string(static_cast<int>(deviceSelect))
+				+ " value='" + deviceSelectValue + "' index=" + std::to_string(deviceSelectIndex) + ")");
 			return false;
 		}
 
@@ -431,8 +561,13 @@ bool Grabber::openDevice() {
 			// Optional userset.
 		}
 
-		// Trim the GUI parameter group to only the nodes this specific camera exposes.
-		rebuildAvailableParameters();
+		// Trim the GUI parameter group to only the nodes this specific camera
+		// exposes. Only during the FIRST setup() attempt: on a late (hot-plug)
+		// open the GUI/JSON already consumed the group, and a rebuild's
+		// group.clear() would pull the parameters out from under them.
+		if (!firstSetupAttemptDone) {
+			rebuildAvailableParameters();
+		}
 
 		const auto payloadSize = findNode<peak::core::nodes::IntegerNode>(nodemapRemoteDevice, "PayloadSize")->Value();
 		const auto bufferCount = dataStream->NumBuffersAnnouncedMinRequired();
@@ -450,7 +585,7 @@ bool Grabber::openDevice() {
 		allocatePixelBuffers();
 		return true;
 	} catch (const std::exception& e) {
-		ofLogError("ofxIdsPeak") << "openDevice failed: " << e.what();
+		logOpenFailure(std::string("openDevice failed: ") + e.what());
 		device.reset();
 		dataStream.reset();
 		nodemapRemoteDevice.reset();
@@ -654,26 +789,60 @@ void Grabber::rebuildAvailableParameters() {
 
 void Grabber::registerParameterListeners() {
 	parameterListeners.unsubscribeAll();
-	parameterListeners.push(parameters.exposureAuto.newListener([this](bool&) { applyParameters(); }));
-	parameterListeners.push(parameters.exposureUs.newListener([this](float&) { applyParameters(); }));
-	parameterListeners.push(parameters.gainAuto.newListener([this](bool&) { applyParameters(); }));
-	parameterListeners.push(parameters.gain.newListener([this](float&) { applyGainManual(); }));
-	parameterListeners.push(parameters.gamma.newListener([this](float&) { applyParameters(); }));
-	parameterListeners.push(parameters.wbAuto.newListener([this](bool&) { applyParameters(); }));
-	parameterListeners.push(parameters.wbR.newListener([this](float&) { applyParameters(); }));
-	parameterListeners.push(parameters.wbG.newListener([this](float&) { applyParameters(); }));
-	parameterListeners.push(parameters.wbB.newListener([this](float&) { applyParameters(); }));
-	parameterListeners.push(parameters.fps.newListener([this](float&) { applyParameters(); }));
-	parameterListeners.push(parameters.blackLevel.newListener([this](float&) { applyParameters(); }));
-	parameterListeners.push(parameters.reverseX.newListener([this](bool&) { applyParameters(); }));
-	parameterListeners.push(parameters.reverseY.newListener([this](bool&) { applyParameters(); }));
-	parameterListeners.push(parameters.saturation.newListener([this](float&) { applyParameters(); }));
-	parameterListeners.push(parameters.sharpness.newListener([this](float&) { applyParameters(); }));
-	parameterListeners.push(parameters.exposureAutoUpperUs.newListener([this](float&) { applyParameters(); }));
-	parameterListeners.push(parameters.exposureAutoLowerUs.newListener([this](float&) { applyParameters(); }));
-	parameterListeners.push(parameters.gainAutoUpper.newListener([this](float&) { applyParameters(); }));
-	parameterListeners.push(parameters.gainAutoLower.newListener([this](float&) { applyParameters(); }));
-	parameterListeners.push(parameters.outputFormat.newListener([this](int&) { reconfigureOutputFormat(); }));
+	// Every listener body is gated on `initialized`: after a device loss the
+	// listeners stay registered while the init thread re-opens the camera,
+	// and an ungated GUI change would then race the init thread's assignment
+	// of the device/nodemap pointers. `initialized` is atomic and set LAST in
+	// the open sequence, so initialized == true implies the nodemap is valid.
+	// Values changed while waiting still land in the ofParameters and are
+	// applied by the applyParameters() call of the next successful open.
+	auto applyIfLive = [this] {
+		if (initialized) {
+			applyParameters();
+		}
+	};
+	parameterListeners.push(parameters.exposureAuto.newListener([applyIfLive](bool&) { applyIfLive(); }));
+	parameterListeners.push(parameters.exposureUs.newListener([applyIfLive](float&) { applyIfLive(); }));
+	parameterListeners.push(parameters.gainAuto.newListener([applyIfLive](bool&) { applyIfLive(); }));
+	parameterListeners.push(parameters.gain.newListener([this](float&) {
+		if (initialized) {
+			applyGainManual();
+		}
+	}));
+	parameterListeners.push(parameters.gamma.newListener([applyIfLive](float&) { applyIfLive(); }));
+	parameterListeners.push(parameters.wbAuto.newListener([applyIfLive](bool&) { applyIfLive(); }));
+	parameterListeners.push(parameters.wbR.newListener([applyIfLive](float&) { applyIfLive(); }));
+	parameterListeners.push(parameters.wbG.newListener([applyIfLive](float&) { applyIfLive(); }));
+	parameterListeners.push(parameters.wbB.newListener([applyIfLive](float&) { applyIfLive(); }));
+	parameterListeners.push(parameters.fps.newListener([applyIfLive](float&) { applyIfLive(); }));
+	parameterListeners.push(parameters.blackLevel.newListener([applyIfLive](float&) { applyIfLive(); }));
+	parameterListeners.push(parameters.reverseX.newListener([applyIfLive](bool&) { applyIfLive(); }));
+	parameterListeners.push(parameters.reverseY.newListener([applyIfLive](bool&) { applyIfLive(); }));
+	parameterListeners.push(parameters.saturation.newListener([applyIfLive](float&) { applyIfLive(); }));
+	parameterListeners.push(parameters.sharpness.newListener([applyIfLive](float&) { applyIfLive(); }));
+	parameterListeners.push(parameters.exposureAutoUpperUs.newListener([applyIfLive](float&) { applyIfLive(); }));
+	parameterListeners.push(parameters.exposureAutoLowerUs.newListener([applyIfLive](float&) { applyIfLive(); }));
+	parameterListeners.push(parameters.gainAutoUpper.newListener([applyIfLive](float&) { applyIfLive(); }));
+	parameterListeners.push(parameters.gainAutoLower.newListener([applyIfLive](float&) { applyIfLive(); }));
+	parameterListeners.push(parameters.outputFormat.newListener([this](int&) {
+		if (initialized) {
+			reconfigureOutputFormat();
+		}
+	}));
+}
+
+void Grabber::beginParameterBatch() {
+	parameterListeners.unsubscribeAll();
+}
+
+void Grabber::endParameterBatch() {
+	registerParameterListeners();
+	// Apply the freshly-loaded tunable parameters to the device once. Output
+	// format / buffer layout are deliberately not reconfigured here: doing so
+	// reallocates buffers the capture thread is actively writing into.
+	if (initialized) {
+		applyParameters();
+	}
 }
 
 void Grabber::applyParameters() {
@@ -894,6 +1063,7 @@ void Grabber::threadedFunction() {
 			dataStream->QueueBuffer(buffer);
 
 			frameCounter++;
+			consecutiveCaptureErrors = 0;
 			if (!channelSendBuffer.isAllocated()
 				|| channelSendBuffer.getWidth() != imageWidth
 				|| channelSendBuffer.getHeight() != imageHeight
@@ -908,6 +1078,14 @@ void Grabber::threadedFunction() {
 		} catch (const std::exception& e) {
 			errorCounter++;
 			ofLogVerbose("ofxIdsPeak") << "Acquisition error: " << e.what();
+			// A run of back-to-back failures with no successful frame in
+			// between almost always means the camera was unplugged. Flag the
+			// loss and exit; update() (main thread) tears the device down so
+			// a later setup() can reconnect.
+			if (++consecutiveCaptureErrors >= kMaxConsecutiveCaptureErrors) {
+				deviceLost = true;
+				break;
+			}
 		}
 	}
 }
